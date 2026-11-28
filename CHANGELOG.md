@@ -1,5 +1,54 @@
 # Changelog
 
+## 1.4.0 (2026-11-28)
+
+**A new router family: Archer AX1300** (firmware 1.5.4, `encrypted-v2`) - and the parental controls, Wi-Fi schedule
+and TR-069 settings its generation of firmware has.
+
+### Added
+- **Profile-generation parental controls** (Archer AX1300 and others with per-device profiles): `parental_control`
+  now speaks both generations - HomeShield (Archer BE) and profiles - and picks the one the router answers to with a
+  read before anything is planned. The same actions work on both, plus `update_owner` (change bedtime, daily limits,
+  devices or keywords of an existing profile). Profiles are created with simple fields: `bedtime {from, to}`,
+  `weekday_limit_minutes`, `weekend_limit_minutes`, `blocked_sites`, `allowed_sites`, `website_mode`.
+  **New profiles default to "internet allowed at all hours"** - the router's own default timetable blocks the
+  internet completely. A profile name works wherever an `owner_id` is asked for.
+- **Older Wi-Fi schedule**: `wifi_schedule` falls back to the AX1300's form (whole hours, all bands together) when
+  the newer one is absent. A half-hour time is refused with "ask the user which whole hour", never rounded.
+- **CWMP / TR-069**: `router_get section=cwmp` and `admin action=status` show it, with the password masked and a
+  warning when the connection-request login is still the factory default `admin/admin`.
+- `router_catalog filter=` matches any word ("TR-069 CWMP remote management" finds `cwmp`).
+- Bench: `bench/features.py` (the AX1300 suite) and the **thought recap** (`BENCH_THINK_RECAP=1`, the project
+  owner's design): each turn's reasoning is carried into the next turn as plain text, because chat templates of
+  thinking models strip earlier `<think>` blocks; a model that ends with an empty reply is reminded once.
+
+- **Small tier:** `wifi_schedule` joins the core tool set (14 tools); `router_status` shows TR-069/CWMP.
+- **Apply recovery:** an apply carrying the EXACT confirm token of one preview, but missing arguments (seen: Bonsai
+  27B and Gemma 4 E4B dropping `action` / `blocked` repeatedly), completes that previewed call. A garbled token
+  still applies nothing.
+- **Substitute guard:** after a request the router cannot do is refused (22:30 on a whole-hour schedule), the
+  preview of a different value says "STOP - ASK THE USER FIRST", and such a preview cannot be confirmed by repeating
+  the request.
+- An unexpected error inside the tool is now a NOT DONE reply with a link to report it on GitHub, never a crash.
+- README: "Know every device on your network" (maker from the MAC, the built-in mDNS client, private-MAC
+  uncovering) moved up front; "Found a problem?" - we watch the issue tracker live.
+- Local-model results for the AX1300 suite (Qwen 3.5 9B and Bonsai 27B 24/24) in the README and
+  `docs/local-model-bench.md`.
+
+### Fixed
+- **Schedules are never invented:** a garbled or incomplete rule used to fall back to the built-in default
+  (23:00-07:00, every day) and be reported as done. Unknown rule fields are refused, a new rule needs start, end and
+  days, and numeric days are refused.
+- Adding a rule to a switched-off older-style schedule now switches it on in the same change (a model said
+  "scheduled" while the schedule stayed off).
+- Passwords in CamelCase fields (`ConnectionRequestPassword`, `STUNPassword`) were not masked.
+- Common words used as values (`admin`) were scrubbed out of tool names, paths and `next_call` hints.
+- A table row whose nested objects came back in a different key order, or whose emptied list came back as `{}`,
+  looked "changed since" to undo and verification.
+- A missing form answering HTTP 404 (newer web UIs) was not treated like "no such callback" by feature fallbacks.
+- Keyword lists strip `*` wildcards (keywords already match anywhere in an address); `wifi_schedule` takes
+  `bands: ["all"]`.
+
 ## 1.3.0 (2026-11-24)
 
 **"What is that device?"** - the question most people have about their network, answered in one call.

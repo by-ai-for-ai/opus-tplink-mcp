@@ -111,10 +111,32 @@ def _sites(ctx: Ctx) -> list[str]:
     sites = ctx.arg("sites")
     if not isinstance(sites, list) or not all(isinstance(s, str) for s in sites):
         raise UsageError("sites must be a list of domain strings")
-    return [s.strip() for s in sites if s.strip()]
+    # '*casino*' means 'casino' (seen from Qwen 9B on the profile generation; same habit here)
+    out = [s.strip().strip("*").strip().strip(".") for s in sites]
+    return [s for s in out if s]
 
 
 def parental_control(ctx: Ctx) -> Plan | dict[str, Any]:
+    from ..transport import RouterError, is_absent
+    from . import patrol
+
+    # Two generations: HomeShield custom ops (BE routers) and per-device profiles ("patrol", e.g. AX1300).
+    # device_config names supportPatrolMark only on the profile generation's firmware; otherwise try
+    # HomeShield and fall back on "no such callback" HERE, so the tool is never cached as absent.
+    # Decide with a READ before any plan is built: HomeShield write actions (add/remove owner) send nothing at
+    # plan time, so they would never discover that this router speaks the other generation.
+    if "supportPatrolMark" in ctx.device_config() and patrol.is_patrol(ctx):
+        return patrol.parental(ctx)
+    try:
+        ctx.t.call(PACTRL, "getOwnerTotalData")
+    except RouterError as exc:
+        if is_absent(exc) and patrol.is_patrol(ctx):
+            return patrol.parental(ctx)
+        raise
+    return _homeshield(ctx)
+
+
+def _homeshield(ctx: Ctx) -> Plan | dict[str, Any]:
     action = ctx.arg("action", "owners")
     call = ctx.t.call
     if action == "owners":
@@ -170,6 +192,9 @@ def parental_control(ctx: Ctx) -> Plan | dict[str, Any]:
         plan.add(forms.plan_custom(PACTRL, "delOwnerInList", {"ownerList": [owner]}))
         plan.critical_reasons.append("deletes a parental-control profile (its filters and time limits)")
         return plan
+    if action == "update_owner":
+        return {"error": "not supported by this tool on this router (HomeShield parental controls): change a profile "
+                         "with filter_set / allowed_sites_set / internet_block, or in the router's web page or app"}
     if action == "add_owner":
         fields = ctx.obj("owner")
         if not fields:

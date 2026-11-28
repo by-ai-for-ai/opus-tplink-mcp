@@ -389,3 +389,8 @@ class EncryptedRouterTransport:
     def download(self, path: str, fields: dict[str, str]) -> tuple[bytes, str]:  # noqa: ARG002
         raise RouterError("unsupported", "file download is not implemented for the encrypted protocol; "
                                          "use the router's web page")
+
+
+def is_absent(exc: BaseException) -> bool:
+    """The device does not have this form/op ("no such callback", or HTTP 404 on newer UIs)."""
+    return isinstance(exc, RouterError) and (exc.code == "no such callback" or "HTTP 404" in exc.message)

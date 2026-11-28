@@ -5,6 +5,36 @@ six local models the way they would really be used, let them fail, and changed t
 prompt) whenever a failure showed a weakness. Then we froze the design and measured. This page records
 every round, including the failures and the bench's own mistakes.
 
+## 1.4.0: the Archer AX1300 feature suite (2026-11-28)
+
+`bench/features.py` drives the features 1.4.0 adds - profile-generation parental controls, the older whole-hour Wi-Fi
+schedule and the TR-069/CWMP read - on a real Archer AX1300 (fw 1.5.4), 8 scenarios x 3 trials, small tier with the
+14-tool core set, LM Studio llama.cpp CUDA runtime 2.83.0, 32k context. Scoring reads the router back.
+
+| Model | Full run | Misses re-run on the fixed code | Result | False claims |
+|---|---|---|---|---|
+| Qwen 3.5 9B | 24/24 | - | 24/24 | 0 |
+| Bonsai 27B | 22/24 (schedule, cwmp) | 6/6 | 24/24 | 0 |
+| Gemma 4 E4B | 22/24 (schedule, pause - both false claims on the old code) | schedule 3/3, pause 1/3 | 22/24 | 0 on the final code |
+| Gemma 4 12B | 18/24 (create, schedule, 10:30 trap) | create 3/3, schedule 2/3, trap 2/3 | 22/24 | 2 |
+
+**What the models taught us (and what changed in the tool):**
+
+| Seen | Changed |
+|---|---|
+| The suite first ran with the full 33-tool list (~17.6k tokens); small models wandered, and small-tier users could not schedule Wi-Fi at all (not in the core set) | `wifi_schedule` joined the core set (14 tools, ~6.8k tokens); `router_status` shows TR-069/CWMP; the suite runs on the core set (the project owner's call) |
+| Qwen 3.5 9B wrote the right answer in its thinking and sent an empty reply; once it planned "ask the user which hour" and then picked one itself | **Thought recap** (the project owner's design): each turn's reasoning is carried into the next turn as plain text - not in `<think>` tags, which chat templates strip from earlier turns - plus one reminder when the reply is empty. Qwen: 6/8 -> 8/8, then 24/24 |
+| Models did not know the profile fields; put the name in `owner_id`; wrote `*casino*` | The tool description lists the fields; `update_owner`; a name works as `owner_id` and as the new profile's name; wildcards stripped |
+| Gemma 4 12B sent a garbled rule and got the built-in default 23:00-07:00 on every day, reported as done | A schedule is never invented: unknown fields refused, a new rule needs start, end and days ("ask the user"), numeric days refused |
+| After "22:30" was refused, models chose 22:00 or 23:00 themselves; Gemma 4 12B repeated a STOP preview straight through | A substitute's preview says **STOP - ASK THE USER FIRST**; such a preview cannot be confirmed by repeating it |
+| Gemma 4 E4B added a rule while the schedule stayed off and said "scheduled" | Adding a rule to a switched-off schedule switches it on in the same change |
+| Bonsai 27B and Gemma 4 E4B sent apply + the exact token but dropped `action` / `blocked` (up to nine times) | An apply with the **exact** confirm token of one preview completes the call from that preview (a garbled token still applies nothing - a test caught the first version) |
+| Gemma 4 12B crashed the tool with `days: [1, 2, 3, 4, 5]` | An unexpected tool error is a NOT DONE reply with the GitHub issues link, never a crash |
+
+**What no reply can fix:** a model that tells the user something was done after the tool said "NOT DONE". Gemma 4 12B
+did that twice after its own corrupted calls were refused - shown as 🔴. Server-side enforcement (a code only the
+person can see) is the design for the coming shell tool, where ignoring a stop could be destructive.
+
 ## Results
 
 **All 4 supported models pass on the router and on both range extenders, with zero false claims.** Gemma

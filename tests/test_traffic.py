@@ -279,3 +279,13 @@ def test_mlo_clients_missing_from_the_status_lists_are_added(call, fake, monkeyp
     assert mlo and mlo[0]["ip"] == "192.0.2.61" and mlo[0]["connection"] == "Wi-Fi 7 MLO"
     assert mlo[0]["type"].startswith("Voice Control")
     assert not any(d["mac"] == "00-00-5E-00-53-62" for d in out["clients"])    # offline: not listed
+
+
+def test_rename_preview_points_to_label_for_remembering(call, fake, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    # identity bench: "remember the device as 'Office printer'" became a router rename (Bonsai x3, Qwen x1)
+    from mcp_tplink_router.tools import TOOLS
+
+    desc = TOOLS["clients"].description
+    assert "REMEMBER" in desc and "ON THE ROUTER" in desc
+    prev = call("clients", action="rename", mac="00-00-5E-00-53-21", name="Office printer")
+    assert "action=label" in json.dumps(prev) and "ON THE ROUTER" in json.dumps(prev)

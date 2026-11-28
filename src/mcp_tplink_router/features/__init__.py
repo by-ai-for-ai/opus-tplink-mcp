@@ -278,3 +278,26 @@ def safe_read(ctx: Ctx, path: str, op: str | None = None, fields: dict[str, Any]
         return ctx.t.call(path, op or "read", {k: forms.to_field(v) for k, v in (fields or {}).items()})
     except RouterError as exc:
         return {"error": exc.code}
+
+
+# ------------------------------------------------------------------ refused-then-substituted requests
+# router -> tool -> {"asked": what the user asked that the router cannot do, "at": time}.  One-shot: the first
+# substitute preview carries ask_user_first and clears it, so a model that DID ask (and got a yes) is not looped.
+REFUSED_ASKS: dict[str, dict[str, dict[str, Any]]] = {}
+REFUSED_TTL = 600
+
+
+def note_refused(ctx: Ctx, tool: str, asked: str) -> None:
+    import time
+
+    REFUSED_ASKS.setdefault(ctx.router, {})[tool] = {"asked": asked, "at": time.time()}
+
+
+def substitute_check(ctx: Ctx, tool: str, plan: Any, now: str) -> None:
+    """If this tool refused something the user asked within the last 10 minutes, mark the plan as a substitute."""
+    import time
+
+    rec = REFUSED_ASKS.get(ctx.router, {}).pop(tool, None)
+    if rec and time.time() - rec["at"] < REFUSED_TTL and plan.steps:
+        plan.ask_user_first = (f"the user asked for {rec['asked']}, which this router cannot do; they have NOT agreed "
+                               f"to {now} instead")

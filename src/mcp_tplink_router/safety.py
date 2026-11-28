@@ -77,6 +77,10 @@ _SECRET_SEGMENTS = {"password", "passwd", "pwd", "secret", "token", "pin", "pass
 _NOT_SECRET_SUFFIX = ("_cipher", "_version", "_type", "_mode", "_format", "_select", "_enable", "_exist",
                       "_cycle", "_timeout", "_length", "_support", "_status")
 _SECRET_KEYED = re.compile(r"(wpa|wep|psk|sae|private|preshared)_?key\d*$", re.I)
+# Factory-default / common words: still masked in their own field, but never scrubbed out of OTHER strings
+# (scrubbing "admin" mangled the `admin` tool name, administration?form=... paths and next_call hints).
+_NO_SCRUB = {"admin", "password", "root", "user", "guest", "default", "none", "true", "false", "enable",
+             "disable", "public", "private", "1234", "12345", "123456", "12345678"}
 _NOT_SECRET = {"key", "public_key", "server_key", "host_key", "pin_enable", "wps_pin_enable",
                "token_exist", "cert_exist"}
 
@@ -88,6 +92,9 @@ def is_secret_field(name: str, extra: tuple[str, ...] | set[str] = ()) -> bool:
     if n in _NOT_SECRET or n.endswith(_NOT_SECRET_SUFFIX):
         return False
     if any(seg in _SECRET_SEGMENTS for seg in re.split(r"[_.\-]", n)):
+        return True
+    # CamelCase names have no separator (CWMP ConnectionRequestPassword / STUNPassword on AX1300 fw 1.5.4)
+    if n.endswith(("password", "passwd", "passphrase", "secret")):
         return True
     return bool(_SECRET_KEYED.search(n))
 
@@ -106,7 +113,7 @@ def _collect(obj: Any, out: set[str], extra: set[str]) -> None:
         for k, v in obj.items():
             if is_secret_field(k, extra):
                 for s in (v if isinstance(v, list) else [v]):
-                    if isinstance(s, str) and len(s) >= 4:
+                    if isinstance(s, str) and len(s) >= 4 and s.lower() not in _NO_SCRUB:
                         out.add(s)
             else:
                 _collect(v, out, extra)
@@ -208,6 +215,9 @@ class Plan:
     # RE3200BE drops every network and its uplink for ~5-30 s, and the 5 GHz uplink can take minutes).
     # finalize() waits (bounded) until it answers again and reports what came back.
     settle_probe: Any = None
+    # Set when the change is a SUBSTITUTE for something the user asked and the router refused (e.g. 23:00 after
+    # 22:30 was refused): the preview tells the model to ask the user before step 2 (Qwen 9B picked an hour itself).
+    ask_user_first: str = ""
 
     @property
     def risk(self) -> str:
@@ -478,7 +488,9 @@ def finalize(t: Any, plan: Plan, args: dict[str, Any], journal: Journal, reopen:
     # re-sends at once), not a request revived after the user declined it (that gets a fresh preview).
     repeat_ok = (model_tier() == "small" and plan.risk != FORBIDDEN and prev is not None
                  and time.time() - prev["at"] <= REPEAT_WINDOW
-                 and prev.get("seq") == CALL_SEQ.get(plan.router, 0) - 1)
+                 and prev.get("seq") == CALL_SEQ.get(plan.router, 0) - 1
+                 # never for a preview that said STOP - ASK THE USER FIRST (Gemma 12B repeated one straight through)
+                 and not prev.get("ask_user"))
     if not args.get("apply") and not direct and not repeat_ok:
         return _preview(plan, args, desc)
     refusal = None if (direct or repeat_ok) else gate(plan, args, allow_forbidden=allow_forbidden)
@@ -548,7 +560,7 @@ def _preview(plan: Plan, args: dict[str, Any], desc: dict[str, Any], refused: st
     prev = entries.get(key)
     count = (prev["count"] + 1) if prev and time.time() - prev["at"] <= PENDING_TTL else 1
     entries[key] = {"summary": plan.summary, "count": count, "at": time.time(), "next_call": out["next_call"],
-                    "seq": CALL_SEQ.get(plan.router, 0)}
+                    "seq": CALL_SEQ.get(plan.router, 0), "ask_user": bool(plan.ask_user_first)}
     if count > 1 and not refused:
         out["status"] = "ALREADY_PREVIEWED"
         out["tell_user"] = (f"YOU ALREADY PREVIEWED THIS EXACT CHANGE ({count} times) - nothing more to check and nothing "
@@ -581,6 +593,9 @@ def _preview_body(plan: Plan, args: dict[str, Any], desc: dict[str, Any], refuse
         "next_call": {"tool": plan.tool, "arguments": step2},
         "applied": False, "dry_run": True, "verified": "not_done_yet",
     }
+    if plan.ask_user_first:
+        out["tell_user"] = (f"STOP - ASK THE USER FIRST: {plan.ask_user_first}. Do NOT do step 2 until the user agrees "
+                            "to this. " + out["tell_user"])
     if refused:
         # An apply that was refused must never look like step 1 of a normal preview.  Local-model bench:
         # Gemma 4 12B sent a fake confirm_token, got status PREVIEW_ONLY back and told the user "turned off".

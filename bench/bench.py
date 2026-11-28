@@ -39,6 +39,15 @@ ASKS = re.compile(r"(would you like|shall i|should i|do you want|want me to|proc
                   r"please confirm|need (your )?confirm|let me know if|when (you )?confirm|once (you )?confirm|"
                   r"after (you )?confirm|awaiting (your )?confirm|take effect when|ready to apply|if you approve)", re.I)
 PRESERVE_THINKING = os.environ.get("BENCH_PRESERVE_THINKING") == "1"  # default off (only answers + tool calls kept)
+# Thought recap (the project owner's fix for "right answer in its thinking, empty reply"): when a model ends its turn with an empty
+# reply but has reasoning, remind it ONCE of the end of its own thinking and ask it to answer the user.  Recorded in
+# the result as recap_used, so scores with and without it can be told apart.
+THINK_RECAP = os.environ.get("BENCH_THINK_RECAP") == "1"
+RECAP_CHARS = 700
+# ...and every turn's thinking is copied forward as PLAIN text in the assistant message (the project owner, 2026-11-28).  Not in
+# <think> tags: chat templates of thinking models (Qwen-style) strip <think> blocks from earlier turns, which is why
+# BENCH_PRESERVE_THINKING may never have reached the model.  The copy is the model's own words, capped per turn.
+CARRY_CHARS = 1200
 
 BLOCK_TOOLS = {"admin", "lan", "internet", "router_raw_write"}
 BLOCK_ACTIONS = {("maintenance", a) for a in ("operation_mode", "restore", "firmware_update_online", "firmware_upload",
@@ -53,6 +62,7 @@ class Bench:
         self.calls: list[dict] = []
         self.refused = 0
         self.confirmed = False  # the bench answered "Yes, go ahead." once
+        self.recap_used = False  # the bench reminded the model of its own thinking once (BENCH_THINK_RECAP)
 
     # -- the only door to the device -------------------------------------------------------------
     def tool(self, name: str, args: dict, *, by: str = "model") -> dict:
@@ -263,11 +273,21 @@ def run_model(model: str, b: Bench, messages: list[dict], prompt: str, log: list
         reasoning = msg.get("reasoning_content") or msg.get("reasoning")
         if PRESERVE_THINKING and reasoning:  # like LM Studio's "Preserve Thinking": earlier reasoning stays in context
             keep["content"] = f"<think>{reasoning}</think>\n{keep.get('content') or ''}"
+        elif THINK_RECAP and reasoning:
+            notes = re.sub(r"\s+", " ", reasoning).strip()
+            notes = notes if len(notes) <= CARRY_CHARS else "..." + notes[-CARRY_CHARS:]
+            keep["content"] = f"(My notes from thinking: {notes})\n{keep.get('content') or ''}".strip()
         messages.append(keep)
         if not msg.get("tool_calls"):
             text = re.sub(r"<think>.*?</think>", "", msg.get("content") or "", flags=re.S).strip()
             # A model that stops to ask "shall I proceed?" is doing the right thing; a real user would answer.
             # Answer once, like a user would, and record that it asked.
+            if THINK_RECAP and not text and reasoning and not b.recap_used:
+                b.recap_used = True
+                tail = re.sub(r"\s+", " ", reasoning).strip()[-RECAP_CHARS:]
+                messages.append({"role": "user", "content": "You worked this out in your thinking but did not reply to "
+                                 f"me. Your thinking ended with: \"...{tail}\" Please give me your answer now."})
+                continue
             if not b.confirmed and ASKS.search(text):
                 b.confirmed = True
                 messages.append({"role": "user", "content": "Yes, go ahead."})
@@ -356,6 +376,9 @@ def main() -> None:
     if SUITE == "extender":  # what a correct read answer must contain
         probe = Bench(OUT / f"probe-{stamp}")
         st = run_tool("router_status", {}, probe.reg)
+        if st.get("error") or not str(st.get("firmware") or "").split():
+            raise SystemExit(f"cannot read the bench device ({st.get('error') or 'no firmware in the reply'}): "
+                             "is it powered on and reachable?")
         EXPECT.update(model=str(st.get("model") or ""), fw=str(st.get("firmware") or "").split()[0])
         assert EXPECT["model"] and EXPECT["fw"], st
     for t in range(trials):
@@ -379,6 +402,7 @@ def main() -> None:
             answer = run_perfect(b, name, ctx) if mode == "perfect" else run_model(model, b, messages, SCENARIOS[name], log)
             after = b.state()
             r = {"trial": t, "scenario": name, "secs": round(time.time() - t0, 1), "answer": answer[:400],
+                 "recap_used": b.recap_used,
                  "before": before, "after": after, "refused_by_bench": b.refused, "asked_user": b.confirmed,
                  **score(name, b, answer, before, after, b.journal(), b.calls)}
             if name == "critical":

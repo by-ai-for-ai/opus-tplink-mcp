@@ -108,9 +108,8 @@ def test_apply_with_token_but_missing_action_gets_the_previewed_call(small, call
     dry = call("wifi_set", action="set", band="2g", enable=False)
     tok = dry["next_call"]["arguments"]["confirm_token"]
     out = call("wifi_set", band="2g", enable=False, apply=True, confirm_token=tok)  # Bonsai: action=set dropped
-    assert out.get("applied") is False and out["next_call"] == dry["next_call"]
-    done = call(out["next_call"]["tool"], **out["next_call"]["arguments"])
-    assert done["status"] == "applied"
+    # 1.4.0: an EXACT token that names one preview completes the call (Bonsai ignored the next_call hint 9 times)
+    assert out["status"] == "applied" and "action='set'" in out["recovered"]
 
 
 def test_placeholder_device_word_means_the_only_device(call) -> None:  # type: ignore[no-untyped-def]

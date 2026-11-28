@@ -60,7 +60,8 @@ def _key(router: str, host: str) -> tuple[str, dict[str, Any]]:
 
 
 _NOT_SELECTORS = {"action", "router", "device", "apply", "confirm_token", "reveal", "intent", "settings", "enable",
-                  "force", "id", "name", "mac", "macs", "ip", "limit", "since", "contains"}
+                  "force", "id", "name", "mac", "macs", "ip", "limit", "since", "contains", "owner_id", "owner",
+                  "blocked", "sites", "key", "rule"}
 
 
 def _feature(tool: str, args: dict[str, Any]) -> str:
@@ -120,4 +121,6 @@ def summary(router: str, host: str) -> dict[str, Any]:
     return {"device": describe_device(router, host),
             "not_supported_here": absent,
             "note": "Learned live on this router's exact firmware. Anything not listed is either supported or not "
-                    "tried yet; a firmware change resets this list."}
+                    "tried yet; a firmware change resets this list. This is ONLY that list: for the router itself "
+                    "(internet, Wi-Fi, firmware, TR-069/CWMP remote management) call router_status without "
+                    "capabilities."}

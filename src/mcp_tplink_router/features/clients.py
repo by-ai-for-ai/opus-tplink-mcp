@@ -412,7 +412,12 @@ def clients(ctx: Ctx) -> Any:
         if len(name) > 64:
             raise UsageError("names are at most 64 characters")
         old = _current_name(ctx, mac)
-        plan = ctx.plan("clients", f"rename {mac} to {name!r}")
+        plan = ctx.plan("clients", f"rename {mac} to {name!r} on the router")
+        # Identity bench (Bonsai 27B x3, Qwen3.5 9B x1): "remember the device as 'Office printer'" became a router
+        # rename every time.  Say the difference in the preview the model reads before it applies.
+        plan.warnings.append("this renames the device ON THE ROUTER, for everyone who uses it. If the user only "
+                             "asked you to remember or note a name for themselves, use action=label instead "
+                             "(saved on this computer, no router change, nothing to confirm)")
         if not old:
             plan.warnings.append("the current name could not be read, so router_undo cannot restore it")
         plan.add(forms.plan_custom("traffic?form=dev_name", "write", {"mac": mac, "alias": name}, label="rename",

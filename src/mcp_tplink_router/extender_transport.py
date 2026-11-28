@@ -320,6 +320,17 @@ class HardenedTransport(_WebSession):
             logger.debug("logout failed: %r", exc)
         self._stok = ""
 
+    def device_config(self) -> dict[str, Any] | None:
+        """The web UI's capability flags (``device_config?form=config``: hidden pages, supported features).
+        Outside /admin/ and plain JSON over HTTPS.  None if unavailable (optional information)."""
+        try:
+            resp = self._post("device_config?form=config", "operation=read")
+            data = self._plain_json(resp) if self._tls else self._decrypted(resp)
+        except Exception as exc:  # noqa: BLE001 - optional information
+            logger.debug("device_config unavailable: %r", exc)
+            return None
+        return data if isinstance(data, dict) else None
+
     def call(self, path: str, op: str, fields: dict[str, str] | None = None, *,
              timeout: float | None = None) -> Any:  # noqa: ARG002
         if not self._stok:

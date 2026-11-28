@@ -53,6 +53,8 @@ class Endpoint:
     volatile: tuple[str, ...] = ()  # live counters/status in rows: ignored when comparing rows
     row_fields: tuple[str, ...] | None = None  # update new/old JSON carry only these fields (UI mapper)
     verify_ignore: tuple[str, ...] = ()  # fields the router overrides itself (not checked after a write)
+    # Action forms that cannot be read back: verify in a table instead - (table path, field that picks the row).
+    verify_in: tuple[str, str] | None = None
     write_fields: tuple[str, ...] | None = None  # fields a form write sends (UI allowlist)
     partial_write: bool = False  # the UI sends ONLY the changed fields (full-form writes are refused)
     timeout: float | None = None  # per-request timeout when the router answers slowly (e.g. WPS ~18 s)
@@ -226,6 +228,39 @@ _CURATED: list[Endpoint] = [
     _ep("avira_parental_control?form=avira_pactrl", kind="action", section="",
         op_risk=dict.fromkeys(("addOwnerInList", "delOwnerInList", "internetBlock", "setFreeWebsite", "setFilterWebsiteInfo"), NORMAL),
         verified=dict.fromkeys(("getOwnerTotalData", "addOwnerInList", "delOwnerInList", "internetBlock", "getDevicesList", "getTodayVisitSites", "getBlockHistory", "getFreeWebsite", "setFreeWebsite", "getFilterWebsiteInfo", "setFilterWebsiteInfo"), "ui") | {"getOwnerTotalData": "live"}),
+    # ---- parental control, profile ("patrol") generation (Archer AX1300 fw 1.5.4) ---------------
+    # Live-captured 2026-11-28.  Profile rows: {key, owner_id, name, client_list[], black/white_website_list
+    # (keywords; an empty list reads back as {}), website_type black|white, enable_workday/weekend_time_limit,
+    # workday/weekend_daily_time (minutes, string), mon_time..sun_time (24 ints, 1 = internet ALLOWED that
+    # hour - all zero means NO internet at any time), internet_blocked, rule_mark, online_total}.
+    _ep("smart_network?form=patrol_enable", section="parental_enable", read_op="read", write_fields=("enable",),
+        verified={"read": "live", "write": "ui"}),
+    _ep("smart_network?form=patrol_limit", section="parental_limits", read_op="read", verified={"read": "live"}),
+    _ep("smart_network?form=patrol_devices", kind="table", section="parental_devices", read_op="load",
+        verified={"load": "live"}),
+    _ep("smart_network?form=patrol_owner_list", kind="table", section="parental_profiles", read_op="load",
+        table_ops=("insert", "update", "remove"), key_field="name",
+        volatile=("online_total", "rule_mark"), verify_ignore=("client_list", "owner_id", "key"),
+        op_risk={"remove": CRITICAL},
+        verified={"load": "live", "insert": "live", "update": "live", "remove": "live"},
+        note="Rows are located by profile name (unique, enforced by the tool); the router's own `key` is sent."),
+    _ep("smart_network?form=patrol_owner_block", kind="action", write_fields=("owner_id", "internet_blocked"),
+        verify_in=("smart_network?form=patrol_owner_list", "owner_id"),
+        verified={"write": "live"}),
+    _ep("smart_network?form=patrol_owner_website_block", kind="action",
+        write_fields=("owner_id", "blocked_status", "website"), verified={"write": "live"}),
+    _ep("smart_network?form=patrol_insights", kind="action", read_op=None, verified={"read": "live"},
+        note="read with owner_id -> {insights:[{spend_online, per_hour[24], time_limit, website_list}]}"),
+    # ---- CWMP / TR-069 (AX1300) ---------------------------------------------------------
+    _ep("cwmp?form=cwmp_setting", section="cwmp", read_op="read",
+                write_fields=("enable", "PeriodicInformEnable", "PeriodicInformInterval", "ConnectionRequestAuth",
+                      "ConnectionRequestUsername", "ConnectionRequestPassword", "ConnectionRequestPath",
+                      "ConnectionRequestPort", "WANIPAddress", "STUNEnable"),
+        secret_fields=("connectionrequestpassword", "password", "stunpassword"),
+        verify_ignore=("vlan_changed",), op_risk={"write": CRITICAL},
+        verified={"read": "live", "write": "live"},
+        note="TR-069: enable=on hands management of the router to the ACS server. The reply carries "
+             "vlan_changed. ACS URL/Username/Password are never returned by the read."),
     # ---- Wi-Fi ------------------------------------------------------------------------
     *[
         _ep(f"wireless?form=wireless_{b}", section=f"wifi_{b}", read_op="read_spf", write_op="write_spf",
@@ -247,6 +282,10 @@ _CURATED: list[Endpoint] = [
     _ep("wireless?form=mlo_host", section="mlo_wifi", secret_fields=("psk_key",)),
     _ep("wireless?form=region", section="wifi_region", write_fields=("country",),
         op_risk={"write": CRITICAL}, verified={"write": "ui"}),
+    _ep("wireless?form=wireless_schedule", section="wifi_schedule_v1", read_op="read", write_fields=("enable", "list", "next_time"),
+        json_fields=("list",), verified={"read": "live", "write": "live"}, partial_write=True,
+        note="Older schedule (AX1300): list = JSON ['sun,mon,...:[fromHour,toHour]'] = Wi-Fi OFF periods "
+             "(reads back {} when empty); enable on/off is written separately, like the UI."),
     _ep("wireless_schedule_v2?form=settings", section="wifi_schedule", list_key="list",
         write_fields=("enable", "next_time"), table_ops=("insert", "update", "remove"), key_field="key",
         op_risk={"inforce": NORMAL, "skip": NORMAL},

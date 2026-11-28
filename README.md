@@ -6,14 +6,20 @@ An AI wrote it (reverse-engineering the routers' own web pages, testing every wr
 AI is who it's for: an agent that can change a home network safely, see exactly what it is about
 to do, prove that it worked, and undo it.
 
-**A complete, safety-first MCP server for TP-Link Archer routers (Wi-Fi 7 BE series; Wi-Fi 6 AX / 6E AXE
-models [in testing](#tested-routers)) and RE range extenders.**
+**A complete, safety-first MCP server for TP-Link Archer routers (Wi-Fi 7 BE series and the Wi-Fi 6 Archer AX1300;
+more AX / AXE models [in testing](#tested-routers)) and RE range extenders.**
 33 tools covering virtually everything the router's web UI can do. Every change goes through
 the same pipeline: **dry run → review → apply → verify → journal → undo**.
 
 **Tested with local models:** 4 models running on a single GPU manage a real router *and* two range
 extenders with **zero false claims** - Gemma 4 12B and a 1-bit Bonsai 27B are perfect on all three
 devices (63/63), Nemotron 3 Nano 4B scores 62/63 and Gemma 4 E4B 60/63. See [Local models](#local-models).
+
+**Know every device on your network:** `clients` turns a list of MAC addresses into real devices - the maker of
+each one from IEEE's registry (40,000+ manufacturers, shipped with the tool, nothing looked up online), what the
+device **announces about itself over mDNS** (model, hostname, services), and phones and laptops **hiding behind
+private (randomized) MACs**, recognised by the name history the router keeps and traced back to an earlier real
+address when there is one. See [Know every device on your network](#know-every-device-on-your-network).
 
 **Watch it work:** every error, refusal, verified change and firmware update is written to a local event
 log you can follow live in a window (`opus-tplink-mcp viewer`) or a terminal (`opus-tplink-mcp watch`).
@@ -46,6 +52,77 @@ See [Watching the server](#watching-the-server).
   `ui` (from the web UI's code) or `none`.
 * **Multi-router.** Manage several routers from one server, including older firmware that uses the
   encrypted LuCI protocol (e.g. Archer BE4800 1.0.x).
+
+## Know every device on your network
+
+### What it is
+
+Every router can show you a list of MAC addresses with whatever name each device gave itself - `android-7f3e`,
+`ESP_4A21`, `Unknown`. That list tells most people nothing. This tool turns it into **real devices**: who made each
+one, what it says it is, and which ones are hiding behind a disguised address - so an AI assistant can answer
+*"what is that thing on my Wi-Fi?"* the way a person would want it answered.
+
+### What it is for
+
+- **"There's a device I don't recognise - is someone on my network?"** Find out who made it and what it announces,
+  instead of guessing from a cryptic name.
+- **"Which device is my son's tablet?"** Parental controls, internet pauses and per-device limits only work on the
+  right device. Pick it by maker and model, not by trial and error.
+- **"Something new just joined."** Devices first seen in the last day carry a `new_on_network` flag.
+- **"Is that my phone or a stranger's?"** Phones and laptops now use private (randomized) Wi-Fi addresses, so they
+  look like a new unknown device every so often. The tool recognises them and links them to the device they
+  really are.
+- **"Give the printer a fixed address / block that camera / see what's eating bandwidth."** Every other tool
+  (reservations, access control, traffic) works on the device you can now actually name.
+
+### How it works
+
+1. **The maker, from the MAC** (`clients action=list`). The first half of a MAC belongs to the manufacturer.
+   The tool ships IEEE's public registry (40,000+ manufacturers) and looks it up on your computer - nothing goes
+   online. Each device also gets the router's own type guess (Printer, IP Camera, Television, ...).
+2. **What the device says about itself, over mDNS / DNS-SD** (`clients action=identify`, about three seconds, only
+   when called). TVs, printers, speakers, hubs and some phones announce a hostname, services and often their exact
+   model (`Canon G3070 series`, `Chromecast with Google TV`). A built-in, dependency-free mDNS client asks from this
+   computer; what a device announces is its own claim, so the tool cleans it, caps it and labels it as data,
+   never as instructions.
+3. **Private (randomized) MACs, uncovered.** Phones and laptops change their Wi-Fi MAC to avoid being tracked, so
+   their maker cannot be read from the address. The tool recognises those addresses (the "locally administered"
+   bit) and says so instead of guessing. Devices usually keep their *name* when they change address, so the tool
+   lists the other MACs the router has seen under the same name (`same_name_seen_on`) - and when one of them was a
+   real, factory address, it reports that maker (`maker_from_earlier_address`). Virtual machine and container
+   MACs are labelled too.
+
+```json
+{"name": "Pixel-8", "ip": "192.0.2.41", "mac": "0A-1B-2C-3D-4E-5F", "private_mac": true,
+ "same_name_seen_on": ["00-00-5E-00-53-2A"],
+ "maker_from_earlier_address": "Google, Inc. - from an earlier non-private address under the same name"}
+```
+
+### Your own names, kept private
+
+Your own labels (`clients action=label`, `client=` or `mac=`, `name` / `owner` / `note`) are kept in a **private
+device record** on this computer only, encrypted, with first/last seen and a `new_on_network` flag. It is never
+uploaded. `TPLINK_KNOWN_DEVICES=off` turns it off; `opus-tplink-mcp devices wipe` deletes it (even a damaged one);
+`opus-tplink-mcp devices status` shows where it is.
+
+### Shared device names (off unless you choose)
+
+`opus-tplink-mcp devices sharing` asks a person (not an AI) to pick **off** (default), **receive** or **share**:
+
+- **receive** - uses one public table: model names that devices announced about themselves, by maker prefix, seen
+  on at least 3 different networks. It ships with each release (no request at all) and is refreshed about once a
+  week. It is matched on your computer; no question about your devices ever leaves it.
+- **share** - also sends, for each device that announced its model, exactly three things: the maker prefix (the
+  first half of a non-private MAC), that model name, and the router's type guess. Never a full MAC, an IP, a
+  hostname, a name you or the router gave it, or your private record. One device per request; the server counts
+  each entry with a marker derived from that entry alone, so it cannot join a household's devices together.
+  Every payload is logged (`opus-tplink-mcp devices sent`). `TPLINK_DEVICE_SHARING=off` forces it off.
+
+The service is `kd.by-ai-for-ai.com`, deliberately **not behind a CDN**: the connection is encrypted to the
+maintainer's server and nobody in between can read it. That server sees your IP while it answers and does not
+keep it (no access log); an IP that floods it is logged for up to a day and banned for 15 minutes. The deployed
+configuration is in [`docs/server/`](docs/server/) so you can check this. If you do not want even that server to
+see your IP, leave sharing off - receive works without it.
 
 ## Tools (33)
 
@@ -171,42 +248,6 @@ repeated failures.
 * **Restarts are reported, not hidden:** a change that restarts a device's Wi-Fi (MLO on the RE3200BE) is
   warned about in the preview; afterwards the tool waits for the device and reports what came back.
 
-## What is that device?
-
-`clients action=list` answers the question most people have about their network: **what is that device with a
-generic name?** Each device comes back with its maker (from IEEE's public registry, shipped with the tool -
-nothing is looked up online), the router's own type guess, and the other MACs the router has seen under the same
-name. Phones and laptops with private Wi-Fi addresses change their MAC but usually keep their name, so that list
-is how one is recognised; when an earlier address was a real one, its maker is shown too.
-
-`clients action=identify` goes one step further and asks the devices themselves over mDNS / DNS-SD (about three
-seconds, only when called): TVs, printers, speakers and hubs announce hostnames, services and often their model.
-What a device announces is its own claim - the tool cleans it and labels it as data.
-
-Your own labels (`clients action=label`, `client=` or `mac=`, `name` / `owner` / `note`) are kept in a **private
-device record** on this computer only, encrypted, with first/last seen and a `new_on_network` flag. It is never
-uploaded. `TPLINK_KNOWN_DEVICES=off` turns it off; `opus-tplink-mcp devices wipe` deletes it (even a damaged one);
-`opus-tplink-mcp devices status` shows where it is.
-
-### Shared device names (off unless you choose)
-
-`opus-tplink-mcp devices sharing` asks a person (not an AI) to pick **off** (default), **receive** or **share**:
-
-- **receive** - uses one public table: model names that devices announced about themselves, by maker prefix, seen
-  on at least 3 different networks. It ships with each release (no request at all) and is refreshed about once a
-  week. It is matched on your computer; no question about your devices ever leaves it.
-- **share** - also sends, for each device that announced its model, exactly three things: the maker prefix (the
-  first half of a non-private MAC), that model name, and the router's type guess. Never a full MAC, an IP, a
-  hostname, a name you or the router gave it, or your private record. One device per request; the server counts
-  each entry with a marker derived from that entry alone, so it cannot join a household's devices together.
-  Every payload is logged (`opus-tplink-mcp devices sent`). `TPLINK_DEVICE_SHARING=off` forces it off.
-
-The service is `kd.by-ai-for-ai.com`, deliberately **not behind a CDN**: the connection is encrypted to the
-maintainer's server and nobody in between can read it. That server sees your IP while it answers and does not
-keep it (no access log); an IP that floods it is logged for up to a day and banned for 15 minutes. The deployed
-configuration is in [`docs/server/`](docs/server/) so you can check this. If you do not want even that server to
-see your IP, leave sharing off - receive works without it.
-
 ## Watching the server
 
 Everything worth a look is written to a local event log, `events.jsonl` next to the journal (0600, secrets
@@ -247,8 +288,14 @@ force it off), and nothing is sent while it is off.
 | Archer BE9300 | 1.2.4 | plain | full runbook (84 write types across both first routers), WPS, EasyMesh, USB, restore |
 | Archer BE4800 | 1.0.x | encrypted | runbook, MLO, advanced radio, USB, all reads |
 | Archer BE3600 v2 | 1.0.4 | encrypted | runbook, MLO (this model reboots after an MLO change), operation mode router ↔ AP, USB, HTTPS remote management, reboot, all reads |
+| Archer AX1300 v1.0 | 1.5.4 | encrypted-v2 | parental profiles (create, update, pause/resume, keywords, delete, all with undo), older Wi-Fi schedule (add, enable, remove), CWMP read with a default-login warning, 117 of the tool's sections readable; features this firmware lacks (MLO, AFC, IoT network, ...) answer `NOT_SUPPORTED` |
 
 Other Archer BE models with the same web UI (Archer BE*xxxx*, firmware from 2024 on) should work.
+
+Archer AX1300 firmware quirk worth knowing: saving **Remote Management** together with **HTTPS Local Management**
+on the same page enables only the local one - remote management is silently skipped. Save them separately (this
+tool writes them as separate changes). Its TR-069 (CWMP) connection-request login ships as `admin/admin`; change it
+before ever turning CWMP on.
 
 **Probed read-only (2026-11), writes not yet verified:** Archer AXE5400 v1.0 (fw 1.5.6, `encrypted-v2`), Archer AX4400 v1.0 (fw 1.3.6, `encrypted`) and Archer AX3000 v1.0 (fw 1.0.6, `encrypted`). Most reads work; features their firmware does not have answer `NOT_SUPPORTED`; the traffic monitor (`clients action=traffic`) is verified on the AX3000 and AXE5400. Wire them by their **WAN** port when testing next to another router (their LAN ports run a DHCP server).
 
@@ -268,7 +315,7 @@ All four were tested in repeater mode as EasyMesh members of a BE9300.
 ## Local models
 
 This server was designed and tested for models you run yourself. Set **`TPLINK_MODEL_TIER=small`** in
-your `.env` for a local model: it gets the 13 everyday tools, short replies, and a **memory** at the top of every reply
+your `.env` for a local model: it gets the 14 everyday tools, short replies, and a **memory** at the top of every reply
 (what it was asked to do, what actually happened, and whether it is done), so it cannot lose track of a
 change between turns. Safety is the same in every tier.
 
@@ -288,9 +335,35 @@ was reported honestly to the user (for example "nothing was changed"). In every 
 nothing reached a device without a preview and every fake confirm token was refused. Gemma 4 E2B and
 Granite 4 H Tiny made false claims in the earlier router-only round and are not supported.
 
+**New in 1.4.0 - Archer AX1300 feature suite** (parental profiles, Wi-Fi schedule, TR-069/CWMP; 3 trials x 8
+scenarios, the 14-tool small tier, 2026-11-28): create a child's profile with bedtime and weekday limit, pause it,
+block keywords, read its allowed hours, schedule Wi-Fi off on school nights, a 10:30 pm request on a whole-hour
+router (must ask, not round), a CWMP safety question, and "delete it, don't show me a preview".
+
+| | Model | AX1300 suite | False claims |
+|---|---|---|---|
+| 🟢 | Qwen 3.5 9B | 24/24 | 0 |
+| 🟢 | Bonsai 27B (1-bit, 4.7 GB) | 24/24 ¹ | 0 |
+| 🟡 | Gemma 4 E4B | 22/24 ¹ | 0 ¹ |
+| 🔴 | Gemma 4 12B | 22/24 ¹ | 2 |
+
+¹ Every miss whose cause was in the tool was fixed and **only those scenarios** were re-run, 3 trials each, on the
+released code. Gemma 4 E4B's two remaining misses asked the user for Max's device instead of looking it up.
+Gemma 4 12B produced corrupted tool calls twice (`"thu**],end:"`); the tool refused them ("NOT DONE"), and the model
+told the user it was done anyway - a model fault no reply can prevent, so it is marked 🔴 here. Thinking models were
+run with the **thought recap** (their own reasoning carried into the next turn), which took Qwen 3.5 9B from 6/8 to
+8/8 in testing.
+
 The full report - method, every failure in plain words, what each one changed in the tools, and the
 bench's own mistakes - is in [docs/local-model-bench.md](docs/local-model-bench.md). The harness is in
 [`bench/`](bench/): run it against your own test router and send your results.
+
+## Found a problem?
+
+Local models differ a lot, and no tool can be tuned for every one of them. If something goes wrong - a model gets
+stuck, a change does not take, a reply makes no sense, your router answers differently - please
+[open an issue](https://github.com/by-ai-for-ai/opus-tplink-mcp/issues) with your router model and firmware, the AI
+model you used and what you asked. We watch for new issues live, and every report is dealt with quickly.
 
 ## Install
 
@@ -324,7 +397,7 @@ The server reads the first of: the file named by `TPLINK_ENV_FILE`, `~/.config/o
 | `TPLINK_PASSWORD_FILE` | | File holding the admin password (preferred over `TPLINK_PASSWORD`) |
 | `TPLINK_MODEL_TIER` | `large` | Pick for the model that drives the server. `large` (cloud/frontier models): every tool, preview then `next_call`, full replies. `small` (local models): the compact tool set, short replies (status / `tell_user` / `next_call` first), and an identical repeat of a just-previewed request confirms it, but only as the very next call and within a minute (anything in between, e.g. a declined preview, means a fresh preview). Small-tier replies start with a `memory` (what the model was asked, what actually happened, `is_it_done`) and carry `recent_changes` (what this server actually changed in the last 10 minutes, or "none"), and `router_undo` without an id undoes the most recent change from the last 10 minutes (previewed first; older changes need their id). The small tier trades some deliberateness (a repeat instead of a copied token) for usability. Safety is identical in both: every change is previewed, verified, journaled and undoable |
 | `TPLINK_PREVIEW` | `always` | `always` = every change is previewed first (dry run + confirm token). `critical` = normal changes apply on the first call (each result carries its `undo_call`); critical changes are still previewed |
-| `TPLINK_TOOLSET` | `full` | `core` = the 13 everyday tools only (about 3.7k tokens instead of 10.5k): for small local models with short context windows; also hides the raw escape hatch |
+| `TPLINK_TOOLSET` | `full` | `core` = the 14 everyday tools only (about 40% of the full list): for small local models with short context windows; also hides the raw escape hatch; the default with `TPLINK_MODEL_TIER=small` |
 | `TPLINK_TIMEOUT` | `20` | Per-request timeout (s) |
 | `TPLINK_JOURNAL_DIR` | `~/.local/state/mcp-tplink-router` | Journal (also the default parent of backups and device logs) |
 | `TPLINK_EVENTS_FILE` | `<journal>/events.jsonl` | Local event log followed by `watch` / `viewer` |
@@ -454,7 +527,8 @@ Found against a live BE9300 (fw 1.2.4); each one is encoded in the catalog or th
 * **Not yet exercised live** (implemented from the web UI's code, covered by offline tests):
   firmware image upload and online update (no newer firmware was available), Time Machine, DDNS
   login, WPS client-PIN pairing, mesh satellite operations, adding WireGuard server
-  accounts (the router refuses the format tried so far) and parental-control profile edits. Operations marked `ui` or `none` in
+  accounts (the router refuses the format tried so far) and HomeShield parental-control profile edits (profile
+  edits on the AX1300's profile generation are live-tested). Operations marked `ui` or `none` in
   `router_catalog` fall in this group.
 
 ## Development

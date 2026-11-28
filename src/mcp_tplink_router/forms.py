@@ -45,8 +45,14 @@ def to_field(value: Any) -> str:
 
 
 def cmp_value(value: Any) -> str:
-    """Comparable string form of any value (nested values as JSON)."""
-    return jdump(value) if isinstance(value, (dict, list)) else to_field(value)
+    """Comparable string form of any value (nested values as JSON).  An empty object equals an empty list:
+    some firmware reads an emptied list back as {} (AX1300 parental keyword lists, schedules)."""
+    if isinstance(value, dict) and not value:
+        value = []
+    # Key order is not meaningful: the AX1300 returns nested objects (parental client_list) in a different
+    # key order on every read, which made an untouched row look "changed since" to undo.
+    return (json.dumps(value, separators=(",", ":"), ensure_ascii=False, sort_keys=True)
+            if isinstance(value, (dict, list)) else to_field(value))
 
 
 def endpoint(path: str) -> catalog.Endpoint:
@@ -527,6 +533,14 @@ def verify(t: Any, step: Step, reply: Any = None) -> dict[str, Any]:
             if ep.row_fields:
                 new = {k: v for k, v in new.items() if k in ep.row_fields}
             return _compare(rows[hits[0]], new, stable(step.path, step.old), ignore | {"key"})
+        if step.kind == "custom" and step.fields and ep and ep.verify_in:
+            table, pick = ep.verify_in
+            rows = [r for r in load_table(t, table) if cmp_value(r.get(pick)) == cmp_value(step.fields.get(pick))]
+            if len(rows) != 1:
+                return {"applied": None, "note": f"could not find the row with {pick}={step.fields.get(pick)!r}"}
+            diff = {k: {"want": v, "got": rows[0].get(k)} for k, v in step.fields.items()
+                    if k != pick and k in rows[0] and cmp_value(rows[0].get(k)) != cmp_value(v)}
+            return {"applied": not diff, **({"mismatch": diff} if diff else {})}
         if step.kind == "custom" and step.fields and ep and is_readable(ep):
             # Custom-op writes (e.g. MLO) whose form can be read back: confirm what we can.  A difference is
             # reported as unconfirmed, not as failure - the form may store values in another shape.

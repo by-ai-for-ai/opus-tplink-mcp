@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime
 from typing import Any
 
@@ -74,6 +75,12 @@ def router_status(ctx: Ctx) -> dict[str, Any]:
         out["firmware"] = {k: fw.get(k) for k in keys}
     out["mode"] = _try(ctx.read, "system?form=sysmode").get("mode")
     out["vpn_client_enabled"] = _try(ctx.read, "vpn?form=enable").get("enable")
+    cw = _try(ctx.read, "cwmp?form=cwmp_setting")  # TR-069 (AX1300): in the core tool small models get
+    if "error" not in cw and cw:
+        out["cwmp_tr069"] = {"enabled": cw.get("enable"), "port": cw.get("ConnectionRequestPort")}
+        warn = cwmp_default_login("cwmp?form=cwmp_setting", cw)
+        if warn:
+            out["cwmp_tr069"]["warning"] = warn
     return out
 
 
@@ -143,7 +150,23 @@ def router_get(ctx: Ctx) -> dict[str, Any]:
     if not ep.read_op:
         raise UsageError(f"{path} is not readable with a plain read ({ep.note}); try router_raw_read")
     data = forms.read_state(ctx.t, path)
-    return {"section": section, "path": path, "data": redact(data, bool(ctx.arg("reveal")), ep.secret_fields)}
+    out = {"section": section, "path": path, "data": redact(data, bool(ctx.arg("reveal")), ep.secret_fields)}
+    warn = cwmp_default_login(path, data)
+    if warn:
+        out["warning"] = warn
+    return out
+
+
+def cwmp_default_login(path: str, data: Any) -> str | None:
+    """TR-069 connection-request login still at the factory admin/admin (seen on AX1300 fw 1.5.4)."""
+    if path != "cwmp?form=cwmp_setting" or not isinstance(data, dict):
+        return None
+    if (str(data.get("ConnectionRequestUsername")), str(data.get("ConnectionRequestPassword"))) != ("admin", "admin"):
+        return None
+    state = "ON" if str(data.get("enable")) == "on" else "off"
+    return (f"CWMP (TR-069) is {state} and its connection-request login is the factory default admin/admin. "
+            "If CWMP is ever switched on, anything that can reach port "
+            f"{data.get('ConnectionRequestPort') or 7547} could use that well-known login: change it first.")
 
 
 def router_catalog(ctx: Ctx) -> dict[str, Any]:
@@ -154,7 +177,9 @@ def router_catalog(ctx: Ctx) -> dict[str, Any]:
     rows = []
     for p in catalog.all_paths():
         d = catalog.describe(p)
-        if flt and flt not in p.lower() and flt not in str(d.get("section") or "").lower():
+        hay = (p + " " + str(d.get("section") or "")).lower()
+        # any word of the filter (a model searched "TR-069 CWMP remote management" and found nothing)
+        if flt and flt not in hay and not any(w in hay for w in re.split(r"[\s,/]+", flt) if len(w) >= 3):
             continue
         ops = d.get("ops") or {}
         row = {"path": p, "section": d.get("section"),

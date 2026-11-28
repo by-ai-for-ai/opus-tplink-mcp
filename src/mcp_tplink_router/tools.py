@@ -14,7 +14,7 @@ from .features import Ctx, UsageError
 from .forms import Conflict
 from .journal import Journal
 from .safety import Plan, finalize, redact
-from .transport import E_LOGIN, RouterError, session
+from .transport import E_LOGIN, RouterError, is_absent, session
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +119,7 @@ def described(tool: ToolDef) -> str:
 
 # TPLINK_TOOLSET=core: the everyday tools only, for small local models (a shorter tool list in a small
 # context window, and no raw escape hatch).  Default: every tool.
-CORE_TOOLS = frozenset({"router_status", "wifi_set", "system", "clients", "dhcp_reservation", "access_control",
+CORE_TOOLS = frozenset({"router_status", "wifi_set", "wifi_schedule", "system", "clients", "dhcp_reservation", "access_control",
                         "parental_control", "port_forwarding", "router_logs", "router_journal", "router_undo",
                         "extender", "extender_set"})
 
@@ -134,7 +134,7 @@ def offered(name: str) -> bool:
 
 
 SHORT_KEYS = ("memory", "about_device", "status", "tell_user", "next_call", "error", "hint", "verified", "applied", "journal_id", "undo_call",
-              "pending", "recent_changes", "router", "changed", "assumed", "refused")
+              "pending", "recent_changes", "router", "changed", "assumed", "refused", "recovered", "report")
 
 
 def shorten(out: dict[str, Any]) -> dict[str, Any]:
@@ -350,6 +350,45 @@ def run_tool(name: str, args: dict[str, Any] | None, reg: Registry | Runtime) ->
     return out
 
 
+_CALL_META = {"apply", "confirm_token", "intent", "router", "reveal"}
+REPORT_HINT = ("This looks like a bug in the tool, not something you did. Please report it: "
+               "https://github.com/by-ai-for-ai/opus-tplink-mcp/issues")
+
+
+def _recover_previewed_call(name: str, args: dict[str, Any] | None,
+                            reg: Registry | Runtime) -> tuple[dict[str, Any] | None, str]:
+    """apply=true + a confirm token that names exactly ONE previewed change, but arguments left out: complete the call
+    from that preview.  Bench (Bonsai 27B, AX1300): previewed a schedule rule, then sent apply + token without
+    action=add nine times and ignored the next_call hint.  Only when every argument it DID send equals the preview's;
+    the token must match that preview exactly (a garbled one still gets only the next_call hint)."""
+    a = dict(args or {})
+    tok = str(a.get("confirm_token") or "")
+    if not a.get("apply") or not tok:
+        return args, ""
+    try:
+        from .safety import pending_for
+
+        rname = reg.get(a.get("router") or "main").name if isinstance(reg, Registry) else reg.name
+        # EXACT token only: with a garbled one the filled-in call would equal the preview, and the small tier's
+        # "repeat the same request to confirm" rule would then apply it with no valid token (caught by a test).
+        prev = [pc for pc in pending_for(rname, name)
+                if str(pc["next_call"].get("arguments", {}).get("confirm_token", "")) == tok]
+    except Exception:  # noqa: BLE001 - recovery is a convenience; never break a call
+        return args, ""
+    if len(prev) != 1:
+        return args, ""
+    full = {k: v for k, v in prev[0]["next_call"].get("arguments", {}).items() if k not in ("apply", "confirm_token")}
+    given = {k: v for k, v in a.items() if k not in _CALL_META}
+    from .forms import cmp_value
+
+    if any(k not in full or cmp_value(full[k]) != cmp_value(v) for k, v in given.items()):
+        return args, ""  # it asked for something else: leave the call alone
+    missing = sorted(k for k in full if k not in given and k not in _CALL_META)
+    if not missing:
+        return args, ""
+    return {**full, **a}, ", ".join(f"{k}={full[k]!r}" for k in missing)
+
+
 def _run_tool_with_memory(name: str, args: dict[str, Any] | None, reg: Registry | Runtime) -> dict[str, Any]:
     """Run a tool call; every reply also carries the server's memory of previewed-but-unapplied changes."""
     from .safety import model_tier, note_call
@@ -369,8 +408,11 @@ def _run_tool_with_memory(name: str, args: dict[str, Any] | None, reg: Registry 
         note_call(reg.get((args or {}).get("router") or "main").name if isinstance(reg, Registry) else reg.name)
     except Exception:  # noqa: BLE001 - unknown router: the tool reports it
         pass
+    args, recovered = _recover_previewed_call(name, args, reg)
     intent = (args or {}).get("intent")
     out = _run_tool(name, args, reg)
+    if recovered and isinstance(out, dict):
+        out["recovered"] = f"your call left out {recovered}; filled in from the change you previewed"
     small = model_tier() == "small"
     out = _error_status(name, args or {}, out)
     if isinstance(out, dict) and str(out.get("error", "")).startswith("there is NO router named"):
@@ -546,6 +588,11 @@ def _run_tool(name: str, args: dict[str, Any] | None, reg: Registry | Runtime) -
                 return out
         except (UsageError, ValueError, TypeError) as exc:
             return {"error": str(exc)}
+        except (AttributeError, KeyError, IndexError) as exc:  # a bug in the tool, not in the request
+            logger.exception("tool bug in %s", name)
+            return {"error": f"internal error in {name} ({type(exc).__name__}). Not done; if this was an apply, check "
+                             "router_journal before trying again",
+                    "report": REPORT_HINT}
         except Conflict as exc:
             return {"error": f"conflict: {exc}"}
         except RouterError as exc:
@@ -565,7 +612,7 @@ def _run_tool(name: str, args: dict[str, Any] | None, reg: Registry | Runtime) -
                        "changed (e.g. after an operation mode switch); check the host setting for this device.")
     elif last.code == E_LOGIN or last.ambiguous:
         out["hint"] = ONE_SESSION_HINT
-    elif last.code == "no such callback" or "HTTP 404" in last.message:
+    elif is_absent(last):
         capabilities.mark_absent(rt.name, rt.host, name, args, last.code)
         return {**capabilities.not_supported(rt.name, rt.host, name, args), "router": rt.name,
                 "hint": NO_CALLBACK_HINT.format(r=rt.name)}
@@ -620,7 +667,7 @@ def _register_all() -> None:
     register(ToolDef(
         "router_status",
         "Router overview: WAN/LAN addresses, internet state, Wi-Fi bands, client counts, CPU/memory, "
-        "firmware, VPN-client switch. On an extender: model, mode, uplink, mesh role. Read-only. "
+        "firmware, VPN-client switch, TR-069/CWMP remote management where the router has it. On an extender: model, mode, uplink, mesh role. Read-only. "
         "capabilities=true: which features this tool has found NOT supported on this router's firmware.",
         core.router_status, {"capabilities": {"type": "boolean"}}, read_only=True, kinds=("router", "extender")))
     register(ToolDef(
@@ -789,13 +836,17 @@ def _register_phase6() -> None:
          "mode": _action(["black", "white"]), "mac": {"type": "string"}, "name": {"type": "string"}}))
     register(ToolDef(
         "parental_control",
-        "HomeShield parental controls (local, per profile/'owner', e.g. a child). action=owners | devices | "
+        "Parental controls (per profile/'owner', e.g. a child). action=owners | devices | "
         "block_history (owner_id) | today_sites (owner_id) | filter_get / allowed_sites_get (owner_id) | "
         "internet_block (owner_id, blocked=true pauses the internet, false resumes) | filter_set / "
-        "allowed_sites_set (owner_id, sites=[domains]) | add_owner (owner={...}) | remove_owner (owner_id).",
+        "allowed_sites_set (owner_id, sites=[domains or keywords]) | add_owner (owner={name, devices [MAC], "
+        "bedtime {from 'HH:00', to 'HH:00'} = no internet then, weekday_limit_minutes, weekend_limit_minutes, "
+        "blocked_sites, allowed_sites, website_mode block|allow}) | update_owner (owner_id, owner={the fields to "
+        "change, same names}) | remove_owner (owner_id). owner_id = the id or name from action=owners.",
         access.parental_control,
         {"action": _action(["owners", "devices", "block_history", "today_sites", "filter_get", "allowed_sites_get",
-                            "internet_block", "filter_set", "allowed_sites_set", "add_owner", "remove_owner"],
+                            "internet_block", "filter_set", "allowed_sites_set", "add_owner", "update_owner",
+                            "remove_owner"],
                            "owners"),
          "owner_id": {"type": "string"}, "blocked": {"type": "boolean"},
          "sites": {"type": "array", "items": {"type": "string"}}, "owner": {"type": "object"}}))
@@ -932,7 +983,7 @@ def _register_phase8() -> None:
          "settings": settings, "enable": enable}))
     register(ToolDef(
         "clients",
-        "Connected devices. action=list (each device's maker and type; optional client=name, IP or MAC: only that device) | identify (also asks the devices themselves over mDNS who they are: hostname, services, model; takes ~3 s; optional client=) | label (mac or client=, name / owner / note: your own label, saved ONLY on this computer, encrypted; the router is not changed) | forget (mac or client=: delete that saved label) | rename (mac, name: the name shown everywhere) | speed (limits/speeds) | "
+        "Connected devices. action=list (each device's maker and type; optional client=name, IP or MAC: only that device) | identify (also asks the devices themselves over mDNS who they are: hostname, services, model; takes ~3 s; optional client=) | label (mac or client=, name / owner / note: use this when the user asks you to REMEMBER, note or call a device something - saved ONLY on this computer, encrypted, no router change, no confirmation) | forget (mac or client=: delete that saved label) | rename (mac, name: renames it ON THE ROUTER for everyone - a change, previewed first) | speed (limits/speeds) | "
         "speed_limit (mac, download_kbps, upload_kbps, enable) | game_accelerator | iot_status | iot_enable | "
         "iot_disable | iot_add / iot_remove (mac or macs: move smart-home devices to the isolated IoT network) | "
         "traffic (no client: which devices are using the most bandwidth RIGHT NOW, ranked, in one call - use this "

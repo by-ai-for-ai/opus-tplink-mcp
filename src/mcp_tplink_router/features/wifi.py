@@ -8,11 +8,13 @@ disconnect every wireless client.
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
 
 from .. import catalog, forms
 from ..safety import Plan
-from . import OFF, ON, Ctx, UsageError, is_on, onoff
+from . import OFF, ON, Ctx, UsageError, is_on, note_refused, onoff, substitute_check
 
 FRIENDLY = {"password": "psk_key", "name": "ssid"}
 BOOLISH = {"enable", "hidden", "mu_mimo", "psc", "disabled_all", "redirect"}
@@ -131,11 +133,26 @@ SCHED = "wireless_schedule_v2?form=settings"
 DAYS = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
 
 
+RULE_KEYS = {"start", "end", "days", "bands", "enable"}
+
+
 def _schedule_row(r: dict[str, Any], base: dict[str, Any] | None = None) -> dict[str, Any]:
+    # Never invent a schedule: Gemma 12B sent a nested/garbled rule and got the built-in default 23:00-07:00 on every
+    # day, "DONE AND VERIFIED"; another call left out days and got every day.  Unknown fields are refused, and a NEW
+    # rule must say start, end and days.
+    unknown = sorted(str(k) for k in r if k not in RULE_KEYS)
+    if unknown:
+        raise UsageError(f"unknown rule field(s) {unknown}; a rule is {{start 'HH:MM', end 'HH:MM', days [sun..sat]}} "
+                         "(plus optional bands, enable)")
+    r = {k: (f"{v:02d}:00" if k in ("start", "end") and isinstance(v, int) and not isinstance(v, bool) else v)
+         for k, v in r.items()}
+    missing = [k for k in ("start", "end", "days") if k not in r] if base is None else []
     row = dict(base or {"key": "", "enable": True, "repeat_days": ",".join(DAYS), "time_start": "23:00",
                         "time_end": "07:00", "band_list": ",".join(catalog.WIFI_BANDS), "next_time": "off"})
     if "days" in r:
         days = r["days"] if isinstance(r["days"], list) else str(r["days"]).split(",")
+        if any(not isinstance(d, str) for d in days):  # Gemma 12B sent [1, 2, 3, 4, 5]: 0 or 1 = Sunday? never guess
+            raise UsageError(f"days must be day names like ['sun','mon','tue','wed','thu'], not numbers ({days})")
         days = [d.strip().lower()[:3] for d in days if d.strip()]
         bad = [d for d in days if d not in DAYS]
         if bad or not days:
@@ -150,15 +167,134 @@ def _schedule_row(r: dict[str, Any], base: dict[str, Any] | None = None) -> dict
             row[dst] = f"{int(hh):02d}:{int(mm):02d}"
     if "bands" in r:
         bands = r["bands"] if isinstance(r["bands"], list) else str(r["bands"]).split(",")
+        if {str(b).lower() for b in bands} & {"all", "both"}:  # models write "all" (seen live, Qwen 9B)
+            bands = list(catalog.WIFI_BANDS)
         if any(b not in catalog.WIFI_BANDS for b in bands):
             raise UsageError(f"bands must be from {catalog.WIFI_BANDS}")
         row["band_list"] = ",".join(bands)
     if "enable" in r:
         row["enable"] = bool(r["enable"])
+    if missing:  # after the format checks, so a malformed value is reported as such
+        raise UsageError(f"a new rule needs {missing}: e.g. start '23:00', end '06:00', days ['sun','mon','tue',"
+                         "'wed','thu']. If the user did not say which days, ask them (all days = sun..sat)")
     return row
 
 
+SCHED_V1 = "wireless?form=wireless_schedule"
+
+
+def _v1_rules(st: dict[str, Any]) -> list[dict[str, Any]]:
+    out = []
+    for i, entry in enumerate(st.get("list") if isinstance(st.get("list"), list) else []):
+        days, _, span = str(entry).partition(":")
+        try:
+            start, end = json.loads(span)
+        except (ValueError, TypeError):
+            start = end = None
+        out.append({"key": str(i), "repeat_days": days,
+                    "time_start": f"{int(start):02d}:00" if start is not None else None,
+                    "time_end": f"{int(end):02d}:00" if end is not None else None, "raw": entry})
+    return out
+
+
+def _v1_entry(rule: dict[str, Any], base: dict[str, Any] | None = None, ctx: Ctx | None = None) -> str:
+    # Whole hours first: a band complaint must never hide it (Qwen 9B then picked 23:00 for "10:30" silently).
+    for k in ("start", "end"):
+        if k in rule and not isinstance(rule[k], int) and not re.fullmatch(r"\s*\d{1,2}(:00)?\s*", str(rule[k])):
+            if ctx is not None:
+                note_refused(ctx, "wifi_schedule", f"Wi-Fi off from {rule.get('start')} to {rule.get('end')}")
+            raise UsageError(f"this router's Wi-Fi schedule works in whole hours only, so {rule[k]!r} cannot be set. "
+                             "Ask the user which whole hour to use instead (e.g. the hour before or after) - do not "
+                             "choose one yourself")
+    bands = rule.get("bands")
+    if bands is not None:
+        bl = {str(b).lower() for b in (bands if isinstance(bands, list) else str(bands).split(","))}
+        if not ({"all", "both"} & bl or {"2g", "5g"} <= bl):  # all of this router's bands = the only choice
+            raise UsageError("not supported by this tool on this router: its Wi-Fi schedule turns off ALL bands "
+                             "together, so one band alone cannot be scheduled. Leave 'bands' out for all bands")
+    # rule.enable means nothing on this form (rules are active while the schedule is on).  Gemma E4B sent
+    # enable=false meaning "Wi-Fi OFF", got a refusal, gave up and claimed success: ignore it instead (noted below).
+    rule = {k: (f"{int(str(v).split(':')[0]):02d}:00" if k in ("start", "end") and str(v).split(':')[0].strip().isdigit()
+                else v) for k, v in rule.items()}
+    row = _schedule_row({k: v for k, v in rule.items() if k not in ("enable", "bands")},
+                        base={"repeat_days": base["repeat_days"], "time_start": base["time_start"],
+                              "time_end": base["time_end"]} if base else None)
+    hours = []
+    for k in ("time_start", "time_end"):
+        hh, _, mm = row[k].partition(":")
+        if mm != "00":
+            raise UsageError("this router's Wi-Fi schedule works in whole hours only (e.g. '23:00'). Ask the user "
+                             "which whole hour to use instead - do not choose one yourself")
+        hours.append(int(hh))
+    return f"{row['repeat_days']}:[{hours[0]},{hours[1]}]"
+
+
+def _wifi_schedule_v1(ctx: Ctx) -> Plan | dict[str, Any]:
+    """Older schedule form (AX1300 fw 1.5.4): one list of 'days:[from,to]' Wi-Fi OFF periods + enable."""
+    action = ctx.arg("action", "get")
+    st = dict(ctx.read(SCHED_V1))
+    st["list"] = st.get("list") if isinstance(st.get("list"), list) else []  # {} when empty
+    rules = _v1_rules(st)
+    if action == "get":
+        return {"enabled": st.get("enable"), "rules": rules,
+                "meaning": "each rule is a period when Wi-Fi is OFF (time_start -> time_end on repeat_days), all "
+                           "bands; whole hours only"}
+    def said(entry: str) -> str:
+        days, _, span = entry.partition(":")
+        a, b = json.loads(span)
+        return f"Wi-Fi off {int(a):02d}:00-{int(b):02d}:00 on {days}"
+
+    plan = ctx.plan("wifi_schedule", f"{action} the Wi-Fi off-schedule", SCHED_V1)
+    if action in ("enable", "disable"):
+        plan.add(forms.plan_write(SCHED_V1, st, {"enable": action == "enable"}))
+        return plan
+    entries = list(st["list"])
+    if action == "add":
+        entries.append(_v1_entry(ctx.obj("rule"), ctx=ctx))
+        plan.summary = f"add schedule rule: {said(entries[-1])}"
+    else:
+        key = str(ctx.need("key"))
+        if not key.isdigit() or int(key) >= len(entries):
+            raise UsageError(f"no schedule rule with key {key!r} (see action=get)")
+        if action == "update":
+            entries[int(key)] = _v1_entry(ctx.obj("rule"), base=rules[int(key)], ctx=ctx)
+            plan.summary = f"change schedule rule {key} to: {said(entries[int(key)])}"
+        elif action == "remove":
+            plan.summary = f"remove schedule rule {key} ({rules[int(key)]['raw']})"
+            entries.pop(int(key))
+        else:
+            raise UsageError(f"unknown action {action!r}")
+    plan.add(forms.plan_write(SCHED_V1, st, {"list": entries}))
+    if action in ("add", "update"):
+        substitute_check(ctx, "wifi_schedule", plan, said(entries[-1] if action == "add" else entries[int(key)]))
+    if action in ("add", "update") and "enable" in ctx.obj("rule"):
+        plan.warnings.append("'enable' inside the rule is ignored on this router: every rule is active while the "
+                             "schedule is on (each rule is a time when Wi-Fi is OFF)")
+    if action == "add" and st.get("enable") != "on":
+        # A rule on a switched-off schedule does nothing; Gemma E4B told the user "scheduled" twice.  Turn it on in
+        # the same change (the web UI saves the list and the switch separately - so does this, as two requests).
+        plan.add(forms.plan_write(SCHED_V1, {**st, "list": entries}, {"enable": True}))
+        plan.summary += " and switch the schedule on"
+    return plan
+
+
 def wifi_schedule(ctx: Ctx) -> Plan | dict[str, Any]:
+    from ..transport import RouterError, is_absent
+
+    try:
+        ctx.read(SCHED)
+    except RouterError as exc:
+        if not is_absent(exc):
+            raise
+        try:
+            ctx.read(SCHED_V1)
+        except RouterError:
+            raise exc from None
+        return _wifi_schedule_v1(ctx)
+    return _wifi_schedule_v2(ctx)
+
+
+def _wifi_schedule_v2(ctx: Ctx) -> Plan | dict[str, Any]:
     action = ctx.arg("action", "get")
     st = ctx.read(SCHED)
     if action == "get":

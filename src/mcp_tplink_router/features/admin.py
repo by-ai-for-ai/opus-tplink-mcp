@@ -28,6 +28,16 @@ def admin(ctx: Ctx) -> Any:
     if action == "status":
         out = {name: safe_read(ctx, path) for name, (path, _, _) in GROUPS.items()}
         out["local_list"] = safe_read(ctx, "administration?form=local")
+        cw = safe_read(ctx, "cwmp?form=cwmp_setting")  # TR-069 remote management by an ISP server (AX1300)
+        if isinstance(cw, dict) and cw:
+            from .core import cwmp_default_login
+
+            out["cwmp_tr069"] = {"enabled": cw.get("enable"), "connection_request_port": cw.get("ConnectionRequestPort"),
+                                 "connection_request_login": cw.get("ConnectionRequestUsername"),
+                                 "ConnectionRequestPassword": cw.get("ConnectionRequestPassword")}
+            warn = cwmp_default_login("cwmp?form=cwmp_setting", cw)
+            if warn:
+                out["cwmp_tr069"]["warning"] = warn
         return out
     if action in GROUPS:
         path, what, crit = GROUPS[action]

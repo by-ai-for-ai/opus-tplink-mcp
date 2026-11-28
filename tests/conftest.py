@@ -38,6 +38,9 @@ def _no_network(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     monkeypatch.setenv("TPLINK_SETTLE_SECONDS", "0")  # no real waiting for a Wi-Fi restart in tests
     monkeypatch.setenv("TPLINK_PASSWORD", "test-password-not-real")
     monkeypatch.setenv("TPLINK_HOST", "192.0.2.1")  # TEST-NET-1, never routable
+    from mcp_tplink_router import features
+
+    features.REFUSED_ASKS.clear()
 
 
 @pytest.fixture
